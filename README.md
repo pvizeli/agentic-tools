@@ -20,6 +20,7 @@ Projects live inside the sandbox. Push changes to GitHub regularly because `--cl
 - Tailscale installed and connected
 - `curl`
 - `sudo` access for the one-time Tailscale operator setup
+- GitHub CLI (`gh`), logged in with `gh auth login`, for `--init`
 
 Example installation commands on Debian/Ubuntu:
 
@@ -45,7 +46,15 @@ Log out and back in after adding the KVM group, so the new group membership take
    chmod +x sbx-t3.sh
    ```
 
-2. Create or start a named sandbox:
+2. Run the one-time host setup:
+
+   ```bash
+   ./sbx-t3.sh --init
+   ```
+
+   This stores your GitHub token as a global `sbx` secret, so Git and `gh` work in every sandbox. See [Initialize the host](#initialize-the-host).
+
+3. Create or start a named sandbox:
 
    ```bash
    ./sbx-t3.sh --name dev
@@ -53,19 +62,43 @@ Log out and back in after adding the KVM group, so the new group membership take
 
    This creates a 50 GB mountless sandbox, starts T3, publishes a local port, and configures Tailscale Serve.
 
-3. Pair a phone or laptop:
+4. Pair a phone or laptop:
 
    ```bash
    ./sbx-t3.sh --pair --name dev
    ```
 
-4. Open the HTTPS URL printed by the script. It has the form:
+5. Open the HTTPS URL printed by the script. It has the form:
 
    ```text
    https://<tailscale-hostname>:8443
    ```
 
 ## Commands
+
+### Initialize the host
+
+```bash
+./sbx-t3.sh --init
+```
+
+Run this once per host, before creating sandboxes (`./sbx-t3.sh init` works too). It currently:
+
+- Stores your GitHub token as a global `sbx` secret. It is the same as running:
+
+  ```bash
+  sbx secret set github -t "$(gh auth token)"
+  ```
+
+  The sandbox proxy injects the token into Git and GitHub requests, so the token never lives inside a sandbox. You can run that command yourself instead of `--init`.
+
+More one-time setup steps may be added to `--init` later. It is safe to re-run, for example after you rotate your GitHub token.
+
+A global secret applies to sandboxes created after it is set. Recreate an existing sandbox to give it the token; your files are kept:
+
+```bash
+./sbx-t3.sh --recreate --name NAME
+```
 
 ### Create or start a sandbox
 
@@ -185,11 +218,15 @@ After creating a sandbox, log in from T3 under:
 
 The T3, Claude, and Codex logins survive normal stop/start operations and `--recreate`. They are deleted by `--cleanup`.
 
-Git credentials are separate from T3's source-control token. If clone or push operations cannot use Git's own credentials, provide a GitHub token through the `sbx` secret proxy:
+Git credentials are separate from T3's source-control token. Give Git a GitHub token through the `sbx` secret proxy by running `--init` once on the host:
 
 ```bash
-sbx secret set github --sandbox dev --command 'gh auth token'
+./sbx-t3.sh --init
+# or directly:
+sbx secret set github -t "$(gh auth token)"
 ```
+
+Use this global secret rather than a sandbox-scoped one (`sbx secret set github --sandbox NAME ...`). Sandbox-scoped secrets are lost on `--recreate`; the global secret is not.
 
 ## Reboot behavior
 
