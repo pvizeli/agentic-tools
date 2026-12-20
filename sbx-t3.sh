@@ -171,12 +171,13 @@ EOF
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") --init                         one-time host setup (global GitHub token
-                                                 for all sandboxes via the sbx secret proxy)
-       $(basename "$0") -n NAME [-d SIZE]              create/start a sandbox with T3
+Usage: $(basename "$0") --init [-n NAME]               set GitHub credentials for one sandbox
+                                                 or globally when NAME is omitted
+       $(basename "$0") -n NAME [-d SIZE] [-m SIZE]    create/start a sandbox with T3
        $(basename "$0") --all                          start every sandbox in the config (e.g. after reboot)
        $(basename "$0") --pair -n NAME                 create a one-time pairing link
-       $(basename "$0") --recreate -n NAME [-d SIZE]   fresh sandbox, same name, ports and URL;
+       $(basename "$0") --recreate -n NAME [-d SIZE] [-m SIZE]
+                                                 fresh sandbox, same name, ports and URL;
                                                  copies the home folder (projects, T3 data,
                                                  logins) over. Also updates T3/Claude/Codex.
        $(basename "$0") --resize -n NAME -d SIZE       same as --recreate with a bigger disk
@@ -185,12 +186,14 @@ Usage: $(basename "$0") --init                         one-time host setup (glob
                                                  config, one after another
        $(basename "$0") --cleanup -n NAME              DELETE the sandbox and all files in it,
                                                  its port, Tailscale route and config entry
-       $(basename "$0") --list                         show sandboxes, ports and disk sizes
+       $(basename "$0") --list                         show sandboxes, ports, disk and memory
 
 Options:
   -n, --name NAME     Sandbox name: 2-63 letters, digits, hyphens or periods
   -d, --disk SIZE     Root disk size, e.g. 50g or 100g (default: $DEFAULT_DISK; recreate
                       keeps at least the current size)
+  -m, --memory SIZE   Memory limit, e.g. 512m or 8g. Set at creation or on
+                      --recreate/--resize. Defaults to the saved value or sbx's default.
   -h, --help          Show this help
 
 Projects live inside the sandbox (no host folder is mounted); push your work regularly.
@@ -213,19 +216,23 @@ run_strict() {
   set -e
 }
 
-# ---- Config: "name local_port tailnet_port workload disk" -----------------------
+# ---- Config: "name local_port tailnet_port workload disk [memory]" -------------
 init_config() {
   [[ -f "$CONFIG" ]] && return
-  printf '# sbx-t3: name local_port tailnet_port workload disk\n' > "$CONFIG"
+  printf '# sbx-t3: name local_port tailnet_port workload disk [memory]\n' > "$CONFIG"
 }
 config_lookup() { awk -v n="$1" '!/^#/ && $1 == n {print $2, $3; exit}' "$CONFIG"; }
 config_field()  { awk -v n="$1" -v f="$2" '!/^#/ && $1 == n {print $f; exit}' "$CONFIG"; }
 config_names()  { awk '!/^#/ && NF >= 3 {print $1}' "$CONFIG"; }
-config_save() {  # name local_port tailnet_port workload disk (adds or replaces the line)
+config_save() {  # name local_port tailnet_port workload disk memory (adds or replaces the line)
   local tmp
   tmp="$(mktemp)"
-  awk -v n="$1" '!/^#/ && $1 == n {next} {print}' "$CONFIG" > "$tmp"
-  printf '%s %s %s %s %s\n' "$@" >> "$tmp"
+  awk -v n="$1" '
+    $0 == "# sbx-t3: name local_port tailnet_port workload disk" { $0 = $0 " [memory]" }
+    !/^#/ && $1 == n {next}
+    {print}
+  ' "$CONFIG" > "$tmp"
+  printf '%s %s %s %s %s%s\n' "$1" "$2" "$3" "$4" "$5" "${6:+ $6}" >> "$tmp"
   cat "$tmp" > "$CONFIG"; rm -f "$tmp"
 }
 
@@ -268,10 +275,12 @@ sandbox_exists() {
   names="$(sandbox_names)" || die "'sbx ls' failed. Is sbx running and are you logged in (sbx login)?"
   grep -qxF -- "$1" <<< "$names"
 }
-create_sandbox() {  # name disk -> mountless sandbox with our kit, running detached
+create_sandbox() {  # name disk memory -> mountless sandbox with our kit, running detached
+  local -a resources=()
+  [[ -z "$3" ]] || resources=(--memory "$3")
   write_kit
   # sbx create without a path = no host folder mounted (sbx run would mount the cwd)
-  DOCKER_SANDBOXES_ROOT_SIZE="$2" sbx create --name "$1" --kit "$KIT_DIR" "$WORKLOAD" >/dev/null
+  DOCKER_SANDBOXES_ROOT_SIZE="$2" sbx create --name "$1" --kit "$KIT_DIR" "${resources[@]}" "$WORKLOAD" >/dev/null
   sbx run -d --name "$1" >/dev/null
 }
 
@@ -323,41 +332,51 @@ ts() {  # tailscale without sudo once --operator is set
 }
 ts_host() { tailscale status --json 2>/dev/null | sed -n 's/.*"DNSName": *"\([^"]*\)\.".*/\1/p' | head -n 1 || true; }
 
-# ---- Init: one-time host setup (add more init_* steps here) ---------------------
-init_github() {  # global sbx secret: every sandbox gets a GitHub token through the proxy
-  log "Storing your GitHub token as a global sbx secret (used by git/gh in all sandboxes)"
+# ---- Init: host-side credential setup -----------------------------------------
+init_github() {
+  local name="$1" token
+  local -a scope=()
+  if [[ -n "$name" ]]; then
+    sandbox_exists "$name" || die "Sandbox '$name' does not exist. Create it first with: $(basename "$0") -n $name"
+    scope=(--sandbox "$name")
+    log "[$name] Storing your GitHub token as a sandbox-scoped sbx secret"
+  else
+    log "Storing your GitHub token as a global sbx secret"
+  fi
   command -v gh >/dev/null || die "gh not found. Install the GitHub CLI: https://cli.github.com"
-  local token
   token="$(gh auth token 2>/dev/null)" && [[ -n "$token" ]] \
-    || die "gh is not logged in. Run 'gh auth login' first, then: $(basename "$0") --init"
-  sbx secret set github -t "$token" >/dev/null
-  echo "   GitHub token stored. Sandboxes created from now on get it; recreate older ones:"
-  echo "     $(basename "$0") --recreate -n NAME"
+    || die "gh is not logged in. Run 'gh auth login' first, then retry."
+  sbx secret set github "${scope[@]}" -t "$token" >/dev/null
 }
 init() {
   command -v sbx >/dev/null || die "sbx not found. Install: sudo apt-get install docker-sbx"
-  init_github
-  printf '\033[1;32mInit done.\033[0m Create a sandbox with: %s -n NAME\n' "$(basename "$0")"
+  init_github "$1"
+  printf '\033[1;32mGitHub token stored.\033[0m\n'
 }
 
 # ---- One sandbox: create/start, T3, port, Tailscale ---------------------------
-up() {  # name [disk] -> sandbox running, T3 up, port published, Tailscale route set
-  local name="$1" disk="${2:-$DEFAULT_DISK}" ports lp tp
+up() {  # name [disk] [memory] -> sandbox running, T3 up, port published, Tailscale route set
+  local name="$1" disk="${2:-$DEFAULT_DISK}" memory="${3:-}" saved_memory ports lp tp
+  saved_memory="$(config_field "$name" 6)"
   ports="$(config_lookup "$name")"
   [[ -n "$ports" ]] || ports="$(free_ports)" || die "No free port pair found"
   read -r lp tp <<< "$ports"
   log "[$name] ports: local $lp, tailnet $tp"
 
   if sandbox_exists "$name"; then
+    [[ -z "$memory" || "$memory" == "$saved_memory" ]] \
+      || die "[$name] Memory can only be changed by recreating the sandbox: $(basename "$0") --recreate -n $name --memory $memory"
+    memory="$saved_memory"
     log "[$name] starting sandbox (detached)"
     sbx run -d --name "$name" >/dev/null
     disk="$(config_field "$name" 5)"; disk="${disk:-?}"
   else
+    memory="${memory:-$saved_memory}"
     log "[$name] creating mountless $WORKLOAD sandbox (T3 + Claude Code + Codex, disk $disk)"
-    create_sandbox "$name" "$disk"
+    create_sandbox "$name" "$disk" "$memory"
   fi
   # Saved only once the sandbox exists, so a failed create leaves no stale entry
-  config_save "$name" "$lp" "$tp" "$WORKLOAD" "$disk"
+  config_save "$name" "$lp" "$tp" "$WORKLOAD" "$disk" "$memory"
 
   sbx exec "$name" -- sh -c 't3 --version && claude --version && codex --version' >/dev/null \
     || die "[$name] t3, claude or codex not found. Recreate the sandbox (keeps your files):
@@ -418,12 +437,13 @@ update() {  # name -> tools updated, T3 restarted and answering (T3 is restarted
 }
 
 # ---- Recreate: fresh sandbox, same name/ports, home folder copied over ---------
-recreate() {  # name requested_disk
-  local name="$1" disk backup old_disk had_t3=0
+recreate() {  # name requested_disk requested_memory
+  local name="$1" disk memory backup old_disk had_t3=0
   sandbox_exists "$name" || die "Sandbox '$name' does not exist"
   [[ -n "$(config_lookup "$name")" ]] || die "'$name' not in $CONFIG (ports unknown)"
   old_disk="$(config_field "$name" 5)"
   disk="$(max_size "$2" "$old_disk")"
+  memory="${3:-$(config_field "$name" 6)}"
   [[ -n "$2" ]] && valid_size "$old_disk" && (( $(size_mib "$2") < $(size_mib "$old_disk") )) \
     && warn "Requested $2 is smaller than the current $old_disk; keeping $old_disk"
 
@@ -454,11 +474,11 @@ recreate() {  # name requested_disk
 
   local restore_cmd="sbx exec -i $name -- sh -c 'cd /home/agent && tar -xzf -' < $backup"
   log "[$name] creating the new sandbox"
-  run_strict create_sandbox "$name" "$disk"
+  run_strict create_sandbox "$name" "$disk" "$memory"
   (( RS == 0 )) || die "[$name] creating the new sandbox failed. Your data is safe in $backup.
-   Fix the problem, then: $(basename "$0") -n $name -d $disk
+   Fix the problem, then: $(basename "$0") -n $name -d $disk${memory:+ --memory $memory}
    and restore with:   $restore_cmd"
-  config_save "$name" "$(config_field "$name" 2)" "$(config_field "$name" 3)" "$WORKLOAD" "$disk"
+  config_save "$name" "$(config_field "$name" 2)" "$(config_field "$name" 3)" "$WORKLOAD" "$disk" "$memory"
 
   log "[$name] restoring the home folder"
   t3_stop "$name" || die "[$name] could not stop the fresh T3. Data is safe in $backup. Restore: $restore_cmd"
@@ -473,12 +493,13 @@ recreate() {  # name requested_disk
 }
 
 # ---- Parse parameters ---------------------------------------------------------
-ACTION="up"; NAME=""; DISK=""
+ACTION="up"; NAME=""; DISK=""; MEMORY=""
 need_arg() { [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || { echo "Missing value for $1" >&2; usage; exit 2; }; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -n|--name)      need_arg "$@"; NAME="$2"; shift 2 ;;
     -d|--disk)      need_arg "$@"; DISK="$2"; shift 2 ;;
+    -m|--memory)    need_arg "$@"; MEMORY="$2"; shift 2 ;;
     --resize)       ACTION="resize"; shift ;;
     --recreate)     ACTION="recreate"; shift ;;
     --update)       ACTION="update"; shift ;;
@@ -491,15 +512,31 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
   esac
 done
+if [[ -n "$MEMORY" ]]; then
+  case "$ACTION" in
+    up|recreate|resize) ;;
+    *) echo "--memory requires creating or recreating a sandbox" >&2; exit 2 ;;
+  esac
+  if ! valid_size "$MEMORY" || ! awk -v size="$MEMORY" 'BEGIN {
+    unit = tolower(substr(size, length(size)))
+    amount = substr(size, 1, length(size) - 1) + 0
+    exit !(amount >= (unit == "m" ? 512 : 1))
+  }'; then
+    echo "Invalid memory size: $MEMORY (minimum 512m, use e.g. 8g)" >&2
+    exit 2
+  fi
+fi
 init_config
 
 case "$ACTION" in
   init)
-    init
-    exit 0 ;;
+    if [[ -z "$NAME" ]]; then
+      init ""
+      exit 0
+    fi ;;
   list)
-    printf '%-20s %-11s %-13s %-9s %s\n' NAME LOCAL_PORT TAILNET_PORT WORKLOAD DISK
-    awk '!/^#/ && NF >= 3 {printf "%-20s %-11s %-13s %-9s %s\n", $1, $2, $3, ($4 ? $4 : "-"), ($5 ? $5 : "-")}' "$CONFIG"
+    printf '%-20s %-11s %-13s %-9s %-8s %s\n' NAME LOCAL_PORT TAILNET_PORT WORKLOAD DISK MEMORY
+    awk '!/^#/ && NF >= 3 {printf "%-20s %-11s %-13s %-9s %-8s %s\n", $1, $2, $3, ($4 ? $4 : "-"), ($5 ? $5 : "-"), ($6 ? $6 : "-")}' "$CONFIG"
     exit 0 ;;
   all)
     rc=0
@@ -520,6 +557,9 @@ esac
 if [[ -n "$DISK" ]] && ! valid_size "$DISK"; then echo "Invalid disk size: $DISK (use e.g. 50g)" >&2; exit 2; fi
 
 case "$ACTION" in
+  init)
+    init "$NAME"
+    exit 0 ;;
   pair)
     sandbox_exists "$NAME" || die "Sandbox '$NAME' does not exist"
     read -r _ tp <<< "$(config_lookup "$NAME")"
@@ -530,7 +570,7 @@ case "$ACTION" in
     exit 0 ;;
   recreate|resize)
     [[ "$ACTION" == "resize" && -z "$DISK" ]] && { echo "--resize needs --disk SIZE, e.g. -d 100g" >&2; exit 2; }
-    recreate "$NAME" "$DISK"
+    recreate "$NAME" "$DISK" "$MEMORY"
     exit 0 ;;
   cleanup)
     if sandbox_exists "$NAME"; then
@@ -573,7 +613,7 @@ if ! is_ts_operator; then
   sudo tailscale set --operator="$USER"
 fi
 
-up "$NAME" "${DISK:-$DEFAULT_DISK}"
+up "$NAME" "${DISK:-$DEFAULT_DISK}" "$MEMORY"
 
 cat <<EOF
 
@@ -583,9 +623,8 @@ Next steps:
                           (Settings -> Source control). Both are stored in the sandbox:
                           they survive stop/start and --recreate, not --cleanup.
   3. If git push/clone fails (git uses its own credentials, not T3's token),
-     give all sandboxes a GitHub token via the sbx proxy (run once on this host):
-       $(basename "$0") --init
-     (same as: sbx secret set github -t "\$(gh auth token)"; then --recreate -n $NAME)
+     set a GitHub token for this sandbox through the sbx proxy:
+       $(basename "$0") --init -n $NAME
   4. After a host reboot: the kit's startup hook restarts T3 when the sandbox boots.
      If your sandboxes don't come back by themselves, run: $(basename "$0") --all
      (or add to crontab: @reboot sleep 60 && $(realpath "$0") --all >> ~/sbx-t3.log 2>&1)

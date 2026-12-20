@@ -9,7 +9,7 @@ The script:
 - Starts `t3 serve --lan` automatically whenever the sandbox starts.
 - Publishes the T3 server to a host-only local port.
 - Creates a Tailscale HTTPS endpoint for access from another device on your tailnet.
-- Saves sandbox names, local ports, Tailnet ports, workload, and disk sizes in `~/.sbx-t3.conf`.
+- Saves sandbox names, local ports, Tailnet ports, workload, disk sizes, and explicit memory limits in `~/.sbx-t3.conf`.
 
 Projects live inside the sandbox. Push changes to GitHub regularly because `--cleanup` permanently deletes the sandbox and its home directory.
 
@@ -46,21 +46,19 @@ Log out and back in after adding the KVM group, so the new group membership take
    chmod +x sbx-t3.sh
    ```
 
-2. Run the one-time host setup:
-
-   ```bash
-   ./sbx-t3.sh --init
-   ```
-
-   This stores your GitHub token as a global `sbx` secret, so Git and `gh` work in every sandbox. See [Initialize the host](#initialize-the-host).
-
-3. Create or start a named sandbox:
+2. Create or start a named sandbox:
 
    ```bash
    ./sbx-t3.sh --name dev
    ```
 
    This creates a 50 GB mountless sandbox, starts T3, publishes a local port, and configures Tailscale Serve.
+
+3. If you need GitHub credentials for Git or `gh` inside this sandbox, run this on the host:
+
+   ```bash
+   ./sbx-t3.sh --init --name dev
+   ```
 
 4. Pair a phone or laptop:
 
@@ -79,31 +77,18 @@ Log out and back in after adding the KVM group, so the new group membership take
 ### Initialize the host
 
 ```bash
-./sbx-t3.sh --init
+./sbx-t3.sh --init --name NAME  # one existing sandbox
+./sbx-t3.sh --init              # global
 ```
 
-Run this once per host, before creating sandboxes (`./sbx-t3.sh init` works too). It currently:
+Run this on the host after signing in with `gh auth login`. Use `--name` (or `-n`) to scope the token to one existing sandbox, including when global credentials fail for that sandbox. Docker documents that global service secrets apply to existing local sandboxes and that a sandbox-specific secret takes precedence. [Docker credential documentation](https://docs.docker.com/sandboxes-cli/configuration/credentials/#limit-a-secret-to-one-sandbox)
 
-- Stores your GitHub token as a global `sbx` secret. It is the same as running:
-
-  ```bash
-  sbx secret set github -t "$(gh auth token)"
-  ```
-
-  The sandbox proxy injects the token into Git and GitHub requests, so the token never lives inside a sandbox. You can run that command yourself instead of `--init`.
-
-More one-time setup steps may be added to `--init` later. It is safe to re-run, for example after you rotate your GitHub token.
-
-A global secret applies to sandboxes created after it is set. Recreate an existing sandbox to give it the token; your files are kept:
-
-```bash
-./sbx-t3.sh --recreate --name NAME
-```
+You can rerun the same command after rotating your token. After `--recreate`, run the sandbox-scoped command again if you used it, because sandbox-scoped secrets are lost when the old sandbox is removed.
 
 ### Create or start a sandbox
 
 ```bash
-./sbx-t3.sh --name NAME [--disk SIZE]
+./sbx-t3.sh --name NAME [--disk SIZE] [--memory SIZE]
 ```
 
 Example:
@@ -112,7 +97,7 @@ Example:
 ./sbx-t3.sh -n dev -d 100g
 ```
 
-If the sandbox already exists, the script starts it. The root disk defaults to `50g`.
+If the sandbox already exists, the script starts it. The root disk defaults to `50g`. For a new sandbox, pass `--memory 8g` (short form `-m 8g`) to set its RAM limit. The minimum is `512m`. If you omit the flag and there is no saved limit, Docker Sandbox uses its default. [Docker `sbx create` reference](https://docs.docker.com/reference/cli/sbx/create/)
 
 ### Start every configured sandbox
 
@@ -154,7 +139,7 @@ During a rolling update, a failed sandbox does not stop the rest. The command ex
 ### Recreate a sandbox while keeping its data
 
 ```bash
-./sbx-t3.sh --recreate --name NAME [--disk SIZE]
+./sbx-t3.sh --recreate --name NAME [--disk SIZE] [--memory SIZE]
 ```
 
 Recreation replaces the sandbox but preserves the sandbox user's home directory, including projects, T3 data and pairings, Claude and Codex settings, logins, and Git configuration.
@@ -173,13 +158,21 @@ For a disk resize, use:
 
 A recreation cannot reduce the disk below its current size.
 
+To change the memory limit of an existing sandbox, recreate it:
+
+```bash
+./sbx-t3.sh --recreate --name NAME --memory 12g
+```
+
+Recreation interrupts running tasks and preserves the sandbox user's home directory. Both `--recreate` and `--resize` reuse the saved memory limit when you omit `--memory`.
+
 ### List sandboxes
 
 ```bash
 ./sbx-t3.sh --list
 ```
 
-The list includes the sandbox name, local port, Tailnet port, workload, and disk size.
+The list includes the sandbox name, local port, Tailnet port, workload, disk size, and the memory limit saved by the script. A dash means the script has no saved limit.
 
 ### Delete a sandbox
 
@@ -201,8 +194,8 @@ Push work to a remote repository before cleanup.
 The script stores its configuration in `~/.sbx-t3.conf` by default:
 
 ```text
-# sbx-t3: name local_port tailnet_port workload disk
-dev 13773 8443 shell 50g
+# sbx-t3: name local_port tailnet_port workload disk [memory]
+dev 13773 8443 shell 50g 8g
 ```
 
 Set a different config file with:
@@ -239,15 +232,13 @@ After creating a sandbox, log in from T3 under:
 
 The T3, Claude, and Codex logins survive normal stop/start operations and `--recreate`. They are deleted by `--cleanup`.
 
-Git credentials are separate from T3's source-control token. Give Git a GitHub token through the `sbx` secret proxy by running `--init` once on the host:
+Git credentials are separate from T3's source-control token. To give Git a GitHub token through the `sbx` secret proxy, run either command on the host:
 
 ```bash
-./sbx-t3.sh --init
+./sbx-t3.sh --init --name NAME
 # or directly:
-sbx secret set github -t "$(gh auth token)"
+sbx secret set github --sandbox NAME -t "$(gh auth token)"
 ```
-
-Use this global secret rather than a sandbox-scoped one (`sbx secret set github --sandbox NAME ...`). Sandbox-scoped secrets are lost on `--recreate`; the global secret is not.
 
 ## Reboot behavior
 
