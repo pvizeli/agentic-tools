@@ -173,7 +173,9 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") --init [-n NAME]               set GitHub credentials for one sandbox
                                                  or globally when NAME is omitted
-       $(basename "$0") -n NAME [-d SIZE] [-m SIZE]    create/start a sandbox with T3
+       $(basename "$0") --create -n NAME [-d SIZE] [-m SIZE]
+                                                 create a sandbox with T3
+       $(basename "$0") -n NAME                       start an existing sandbox
        $(basename "$0") --all                          start every sandbox in the config (e.g. after reboot)
        $(basename "$0") --pair -n NAME                 create a one-time pairing link
        $(basename "$0") --recreate -n NAME [-d SIZE] [-m SIZE]
@@ -337,7 +339,7 @@ init_github() {
   local name="$1" token
   local -a scope=()
   if [[ -n "$name" ]]; then
-    sandbox_exists "$name" || die "Sandbox '$name' does not exist. Create it first with: $(basename "$0") -n $name"
+    sandbox_exists "$name" || die "Sandbox '$name' does not exist. Create it first with: $(basename "$0") --create -n $name"
     scope=(--sandbox "$name")
     log "[$name] Storing your GitHub token as a sandbox-scoped sbx secret"
   else
@@ -355,7 +357,7 @@ init() {
 }
 
 # ---- One sandbox: create/start, T3, port, Tailscale ---------------------------
-up() {  # name [disk] [memory] -> sandbox running, T3 up, port published, Tailscale route set
+up() {  # name [disk] [memory] [action] -> sandbox running, T3 up, port published, Tailscale route set
   local name="$1" disk="${2:-$DEFAULT_DISK}" memory="${3:-}" saved_memory ports lp tp
   saved_memory="$(config_field "$name" 6)"
   ports="$(config_lookup "$name")"
@@ -371,6 +373,8 @@ up() {  # name [disk] [memory] -> sandbox running, T3 up, port published, Tailsc
     sbx run -d --name "$name" >/dev/null
     disk="$(config_field "$name" 5)"; disk="${disk:-?}"
   else
+    [[ "${4:-}" == "create" ]] \
+      || die "Sandbox '$name' does not exist. Create it with: $(basename "$0") --create -n $name"
     memory="${memory:-$saved_memory}"
     log "[$name] creating mountless $WORKLOAD sandbox (T3 + Claude Code + Codex, disk $disk)"
     create_sandbox "$name" "$disk" "$memory"
@@ -476,7 +480,7 @@ recreate() {  # name requested_disk requested_memory
   log "[$name] creating the new sandbox"
   run_strict create_sandbox "$name" "$disk" "$memory"
   (( RS == 0 )) || die "[$name] creating the new sandbox failed. Your data is safe in $backup.
-   Fix the problem, then: $(basename "$0") -n $name -d $disk${memory:+ --memory $memory}
+   Fix the problem, then: $(basename "$0") --create -n $name -d $disk${memory:+ --memory $memory}
    and restore with:   $restore_cmd"
   config_save "$name" "$(config_field "$name" 2)" "$(config_field "$name" 3)" "$WORKLOAD" "$disk" "$memory"
 
@@ -500,6 +504,7 @@ while [[ $# -gt 0 ]]; do
     -n|--name)      need_arg "$@"; NAME="$2"; shift 2 ;;
     -d|--disk)      need_arg "$@"; DISK="$2"; shift 2 ;;
     -m|--memory)    need_arg "$@"; MEMORY="$2"; shift 2 ;;
+    --create)       ACTION="create"; shift ;;
     --resize)       ACTION="resize"; shift ;;
     --recreate)     ACTION="recreate"; shift ;;
     --update)       ACTION="update"; shift ;;
@@ -514,7 +519,7 @@ while [[ $# -gt 0 ]]; do
 done
 if [[ -n "$MEMORY" ]]; then
   case "$ACTION" in
-    up|recreate|resize) ;;
+    create|recreate|resize) ;;
     *) echo "--memory requires creating or recreating a sandbox" >&2; exit 2 ;;
   esac
   if ! valid_size "$MEMORY" || ! awk -v size="$MEMORY" 'BEGIN {
@@ -596,7 +601,7 @@ case "$ACTION" in
       warn "Sandbox '$NAME' does not exist"
     fi
     sed -i "/^$NAME /d" "$CONFIG"
-    echo "Done. Recreate with: $(basename "$0") -n $NAME"
+    echo "Done. Create a new sandbox with: $(basename "$0") --create -n $NAME"
     exit 0 ;;
 esac
 
@@ -613,7 +618,7 @@ if ! is_ts_operator; then
   sudo tailscale set --operator="$USER"
 fi
 
-up "$NAME" "${DISK:-$DEFAULT_DISK}" "$MEMORY"
+up "$NAME" "${DISK:-$DEFAULT_DISK}" "$MEMORY" "$ACTION"
 
 cat <<EOF
 

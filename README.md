@@ -46,10 +46,10 @@ Log out and back in after adding the KVM group, so the new group membership take
    chmod +x sbx-t3.sh
    ```
 
-2. Create or start a named sandbox:
+2. Create a named sandbox:
 
    ```bash
-   ./sbx-t3.sh --name dev
+   ./sbx-t3.sh --create --name dev
    ```
 
    This creates a 50 GB mountless sandbox, starts T3, publishes a local port, and configures Tailscale Serve.
@@ -88,16 +88,17 @@ You can rerun the same command after rotating your token. After `--recreate`, ru
 ### Create or start a sandbox
 
 ```bash
-./sbx-t3.sh --name NAME [--disk SIZE] [--memory SIZE]
+./sbx-t3.sh --create --name NAME [--disk SIZE] [--memory SIZE]
+./sbx-t3.sh --name NAME  # start an existing sandbox
 ```
 
 Example:
 
 ```bash
-./sbx-t3.sh -n dev -d 100g
+./sbx-t3.sh --create -n dev -d 100g -m 8g
 ```
 
-If the sandbox already exists, the script starts it. The root disk defaults to `50g`. For a new sandbox, pass `--memory 8g` (short form `-m 8g`) to set its RAM limit. The minimum is `512m`. If you omit the flag and there is no saved limit, Docker Sandbox uses its default. [Docker `sbx create` reference](https://docs.docker.com/reference/cli/sbx/create/)
+Use `--create` when the sandbox is missing. If it already exists, the script starts it. The root disk defaults to `50g`. For a new sandbox, pass `--memory 8g` (short form `-m 8g`) to set its RAM limit. The minimum is `512m`. If you omit the flag and there is no saved limit, Docker Sandbox uses its default. [Docker `sbx create` reference](https://docs.docker.com/reference/cli/sbx/create/)
 
 ### Start every configured sandbox
 
