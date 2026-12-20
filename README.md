@@ -130,6 +130,27 @@ Useful after a host reboot:
 
 This runs `t3 pair` interactively inside the sandbox.
 
+### Update T3, Claude Code and Codex
+
+```bash
+./sbx-t3.sh --update              # every sandbox in the config, one after another
+./sbx-t3.sh --update --name NAME  # one sandbox
+```
+
+For each sandbox, the script:
+
+1. Starts the sandbox if it is stopped.
+2. Stops T3.
+3. Runs the official T3 Code, Claude Code, and Codex installers again inside the sandbox. If one installer fails, the others still run.
+4. Starts T3 again, even if an installer failed, and checks that it answers on its local port.
+5. Prints the tool versions from before and after the update.
+
+The sandbox, its files, ports, and Tailscale URL stay the same. T3 is down for the time the installers take, and open T3 sessions reconnect afterwards. Running agent tasks in that sandbox are interrupted.
+
+During a rolling update, a failed sandbox does not stop the rest. The command exits with a non-zero status if any sandbox failed.
+
+`--recreate` also installs the latest tools, but it replaces the whole sandbox. Use `--update` when only the tools need refreshing.
+
 ### Recreate a sandbox while keeping its data
 
 ```bash

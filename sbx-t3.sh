@@ -33,6 +33,27 @@ RECREATE_EXCLUDES=(
   ./t3-serve.log ./t3-serve.log.1
 )
 
+# --update: re-run the official installers as the sandbox user (same as the kit's install
+# hook). They replace the binaries in ~/.local/bin, which /usr/local/bin links to.
+TOOLS_UPDATE='set -eu
+HOME="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"
+PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+export HOME PATH
+cd "$HOME"
+fetch() { if command -v curl >/dev/null 2>&1; then curl -fsSL "$1"; else wget -qO- "$1"; fi; }
+tmp="$(mktemp -d)"
+trap "rm -rf \"$tmp\"" EXIT
+failed=""
+install() {  # name shell url (one failing installer does not stop the others)
+  echo "-- $1"
+  { fetch "$3" > "$tmp/install.sh" && "$2" "$tmp/install.sh"; } || failed="$failed $1"
+}
+install T3 sh https://t3.codes/install.sh
+install Claude bash https://claude.ai/install.sh
+install Codex sh https://chatgpt.com/codex/install.sh
+[ -z "$failed" ] || { echo "failed:$failed" >&2; exit 1; }'
+TOOLS_VERSIONS='printf "   t3 %s | claude %s | codex %s\n" "$(t3 --version 2>&1 | head -n 1)" "$(claude --version 2>&1 | head -n 1)" "$(codex --version 2>&1 | head -n 1)"'
+
 # Our own kit on top of the plain "shell" sandbox (Debian, git, Docker engine, no agent):
 #   install hooks (once, at create): T3 Code, Claude Code and Codex with their official
 #                 installers (standalone binaries, no Node needed), linked into /usr/local/bin
@@ -159,6 +180,9 @@ Usage: $(basename "$0") --init                         one-time host setup (glob
                                                  copies the home folder (projects, T3 data,
                                                  logins) over. Also updates T3/Claude/Codex.
        $(basename "$0") --resize -n NAME -d SIZE       same as --recreate with a bigger disk
+       $(basename "$0") --update [-n NAME]             update T3, Claude Code and Codex in place and
+                                                 restart T3; without -n: every sandbox in the
+                                                 config, one after another
        $(basename "$0") --cleanup -n NAME              DELETE the sandbox and all files in it,
                                                  its port, Tailscale route and config entry
        $(basename "$0") --list                         show sandboxes, ports and disk sizes
@@ -362,6 +386,37 @@ up() {  # name [disk] -> sandbox running, T3 up, port published, Tailscale route
   printf '\033[1;32m[%s] ready: https://%s:%s\033[0m\n' "$name" "${host:-<host>.ts.net}" "$tp"
 }
 
+# ---- Update: new T3/Claude/Codex in place, then restart T3 --------------------
+update() {  # name -> tools updated, T3 restarted and answering (T3 is restarted even on failure)
+  local name="$1" lp="" rc=0
+  sandbox_exists "$name" || die "Sandbox '$name' does not exist"
+  read -r lp _ <<< "$(config_lookup "$name")"
+  log "[$name] updating T3 Code, Claude Code and Codex (open T3 sessions will reconnect)"
+  sbx run -d --name "$name" >/dev/null   # it must run for exec
+  echo "   before:"; sbx exec "$name" -- sh -c "$TOOLS_VERSIONS" || true
+
+  # Stop T3 first, so the installers never replace a binary that is in use
+  t3_stop "$name" || die "[$name] T3 would not stop, nothing was updated"
+  sbx exec "$name" -- sh -c "$TOOLS_UPDATE" || rc=$?
+  (( rc == 0 )) || warn "[$name] an installer failed (exit $rc); restarting T3 anyway"
+
+  log "[$name] restarting T3"
+  sbx exec "$name" -- /usr/local/bin/t3-serve-up \
+    || die "[$name] t3-serve-up missing. Recreate the sandbox: $(basename "$0") --recreate -n $name"
+  sleep 3
+  t3_running "$name" \
+    || { sbx exec "$name" -- sh -c 'tail -n 30 "$HOME/t3-serve.log" 2>/dev/null || echo "(no log)"' || true
+         die "[$name] t3 serve did not start after the update"; }
+  if [[ -n "$lp" ]]; then
+    t3_answers "$lp" || die "[$name] T3 runs but nothing answers on 127.0.0.1:$lp"
+  else
+    warn "[$name] not in $CONFIG, skipping the port check"
+  fi
+  echo "   after:"; sbx exec "$name" -- sh -c "$TOOLS_VERSIONS" || true
+  (( rc == 0 )) || die "[$name] update incomplete (see above); T3 is running again"
+  printf '\033[1;32m[%s] updated, T3 restarted\033[0m\n' "$name"
+}
+
 # ---- Recreate: fresh sandbox, same name/ports, home folder copied over ---------
 recreate() {  # name requested_disk
   local name="$1" disk backup old_disk had_t3=0
@@ -426,6 +481,7 @@ while [[ $# -gt 0 ]]; do
     -d|--disk)      need_arg "$@"; DISK="$2"; shift 2 ;;
     --resize)       ACTION="resize"; shift ;;
     --recreate)     ACTION="recreate"; shift ;;
+    --update)       ACTION="update"; shift ;;
     --all)          ACTION="all"; shift ;;
     init|--init)    ACTION="init"; shift ;;
     --pair)         ACTION="pair"; shift ;;
@@ -449,6 +505,13 @@ case "$ACTION" in
     rc=0
     for n in $(config_names); do run_strict up "$n"; (( RS == 0 )) || { warn "[$n] failed"; rc=1; }; done
     exit "$rc" ;;
+  update)
+    if [[ -z "$NAME" ]]; then   # rolling: one sandbox at a time, keep going on failure
+      rc=0; names="$(config_names)"
+      [[ -n "$names" ]] || die "No sandboxes in $CONFIG"
+      for n in $names; do run_strict update "$n"; (( RS == 0 )) || { warn "[$n] update failed"; rc=1; }; done
+      exit "$rc"
+    fi ;;
 esac
 
 [[ -n "$NAME" ]] || { echo "Missing required option: --name" >&2; usage; exit 2; }
@@ -462,6 +525,9 @@ case "$ACTION" in
     read -r _ tp <<< "$(config_lookup "$NAME")"
     echo "If the link shows an internal address, add the environment in T3 as: https://$(ts_host):${tp:-?}"
     exec sbx exec -it "$NAME" -- bash -c 't3 pair' ;;
+  update)
+    update "$NAME"
+    exit 0 ;;
   recreate|resize)
     [[ "$ACTION" == "resize" && -z "$DISK" ]] && { echo "--resize needs --disk SIZE, e.g. -d 100g" >&2; exit 2; }
     recreate "$NAME" "$DISK"
