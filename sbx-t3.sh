@@ -150,7 +150,9 @@ EOF
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") -n NAME [-d SIZE]              create/start a sandbox with T3
+Usage: $(basename "$0") --init                         one-time host setup (global GitHub token
+                                                 for all sandboxes via the sbx secret proxy)
+       $(basename "$0") -n NAME [-d SIZE]              create/start a sandbox with T3
        $(basename "$0") --all                          start every sandbox in the config (e.g. after reboot)
        $(basename "$0") --pair -n NAME                 create a one-time pairing link
        $(basename "$0") --recreate -n NAME [-d SIZE]   fresh sandbox, same name, ports and URL;
@@ -297,6 +299,23 @@ ts() {  # tailscale without sudo once --operator is set
 }
 ts_host() { tailscale status --json 2>/dev/null | sed -n 's/.*"DNSName": *"\([^"]*\)\.".*/\1/p' | head -n 1 || true; }
 
+# ---- Init: one-time host setup (add more init_* steps here) ---------------------
+init_github() {  # global sbx secret: every sandbox gets a GitHub token through the proxy
+  log "Storing your GitHub token as a global sbx secret (used by git/gh in all sandboxes)"
+  command -v gh >/dev/null || die "gh not found. Install the GitHub CLI: https://cli.github.com"
+  local token
+  token="$(gh auth token 2>/dev/null)" && [[ -n "$token" ]] \
+    || die "gh is not logged in. Run 'gh auth login' first, then: $(basename "$0") --init"
+  sbx secret set github -t "$token" >/dev/null
+  echo "   GitHub token stored. Sandboxes created from now on get it; recreate older ones:"
+  echo "     $(basename "$0") --recreate -n NAME"
+}
+init() {
+  command -v sbx >/dev/null || die "sbx not found. Install: sudo apt-get install docker-sbx"
+  init_github
+  printf '\033[1;32mInit done.\033[0m Create a sandbox with: %s -n NAME\n' "$(basename "$0")"
+}
+
 # ---- One sandbox: create/start, T3, port, Tailscale ---------------------------
 up() {  # name [disk] -> sandbox running, T3 up, port published, Tailscale route set
   local name="$1" disk="${2:-$DEFAULT_DISK}" ports lp tp
@@ -408,6 +427,7 @@ while [[ $# -gt 0 ]]; do
     --resize)       ACTION="resize"; shift ;;
     --recreate)     ACTION="recreate"; shift ;;
     --all)          ACTION="all"; shift ;;
+    init|--init)    ACTION="init"; shift ;;
     --pair)         ACTION="pair"; shift ;;
     --cleanup)      ACTION="cleanup"; shift ;;
     --list)         ACTION="list"; shift ;;
@@ -418,6 +438,9 @@ done
 init_config
 
 case "$ACTION" in
+  init)
+    init
+    exit 0 ;;
   list)
     printf '%-20s %-11s %-13s %-9s %s\n' NAME LOCAL_PORT TAILNET_PORT WORKLOAD DISK
     awk '!/^#/ && NF >= 3 {printf "%-20s %-11s %-13s %-9s %s\n", $1, $2, $3, ($4 ? $4 : "-"), ($5 ? $5 : "-")}' "$CONFIG"
@@ -494,8 +517,9 @@ Next steps:
                           (Settings -> Source control). Both are stored in the sandbox:
                           they survive stop/start and --recreate, not --cleanup.
   3. If git push/clone fails (git uses its own credentials, not T3's token),
-     give the sandbox a GitHub token via the sbx proxy (run on this host):
-       sbx secret set github --sandbox $NAME --command 'gh auth token'
+     give all sandboxes a GitHub token via the sbx proxy (run once on this host):
+       $(basename "$0") --init
+     (same as: sbx secret set github -t "\$(gh auth token)"; then --recreate -n $NAME)
   4. After a host reboot: the kit's startup hook restarts T3 when the sandbox boots.
      If your sandboxes don't come back by themselves, run: $(basename "$0") --all
      (or add to crontab: @reboot sleep 60 && $(realpath "$0") --all >> ~/sbx-t3.log 2>&1)
